@@ -1,5 +1,30 @@
 # ESPVOCAT Firmware (Hermes edition)
 
+[![Stars](https://img.shields.io/github/stars/psdurco/espvocat-firmware-hermes?style=for-the-badge&logo=github&label=Stars&color=1f6feb)](https://github.com/psdurco/espvocat-firmware-hermes/stargazers)
+[![Forks](https://img.shields.io/github/forks/psdurco/espvocat-firmware-hermes?style=for-the-badge&logo=git&label=Forks&color=2ea043)](https://github.com/psdurco/espvocat-firmware-hermes/forks)
+[![Release](https://img.shields.io/github/v/release/psdurco/espvocat-firmware-hermes?style=for-the-badge&logo=github&label=Release&color=2ea043)](https://github.com/psdurco/espvocat-firmware-hermes/releases)
+[![Last commit](https://img.shields.io/github/last-commit/psdurco/espvocat-firmware-hermes?style=for-the-badge&logo=git&label=Last%20commit&color=007ec6)](https://github.com/psdurco/espvocat-firmware-hermes/commits/main)
+[![License](https://img.shields.io/github/license/psdurco/espvocat-firmware-hermes?style=for-the-badge&label=License&color=brightgreen)](LICENSE)
+
+[![Build](https://img.shields.io/github/actions/workflow/status/psdurco/espvocat-firmware-hermes/build.yml?style=for-the-badge&label=Build)](https://github.com/psdurco/espvocat-firmware-hermes/actions/workflows/build.yml)
+[![MCP tests](https://img.shields.io/github/actions/workflow/status/psdurco/espvocat-firmware-hermes/test-mcp.yml?style=for-the-badge&label=MCP%20tests)](https://github.com/psdurco/espvocat-firmware-hermes/actions/workflows/test-mcp.yml)
+
+[![ESP32-S3](https://img.shields.io/badge/Chip-ESP32--S3-e7352c?style=for-the-badge&logo=espressif&logoColor=white)](https://www.espressif.com/)
+[![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v6.1-e7352c?style=for-the-badge&logo=espressif&logoColor=white)](https://docs.espressif.com/projects/esp-idf/)
+[![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
+[![C](https://img.shields.io/badge/C-A8B9CC?style=for-the-badge&logo=c&logoColor=black)](https://en.wikipedia.org/wiki/C_(programming_language))
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![CMake](https://img.shields.io/badge/CMake-064F8C?style=for-the-badge&logo=cmake&logoColor=white)](https://cmake.org/)
+[![Docker](https://img.shields.io/badge/Docker-builder-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docker/firmware-builder)
+[![xiaozhi-esp32](https://img.shields.io/badge/Fork%20of-xiaozhi--esp32-f59e0b?style=for-the-badge)](https://github.com/78/xiaozhi-esp32)
+[![Bridge](https://img.shields.io/badge/Bridge-espvocat--hermes-7c3aed?style=for-the-badge)](https://github.com/psdurco/espvocat-hermes)
+[![Hermes](https://img.shields.io/badge/Agent-Hermes%20CLI-7c3aed?style=for-the-badge)](https://hermes-agent.nousresearch.com/docs)
+[![Nous Research](https://img.shields.io/badge/Nous%20Research-Hermes-111827?style=for-the-badge)](https://nousresearch.com/)
+![Touch LCD](https://img.shields.io/badge/LCD-360%C3%97360%20round-0ea5e9?style=for-the-badge)
+![Local](https://img.shields.io/badge/100%25%20Local-No%20Cloud-2ea043?style=for-the-badge)
+![Made in Brazil](https://img.shields.io/badge/Made%20in-Brazil-009c3b?style=for-the-badge)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-ff69b4?style=for-the-badge)](https://github.com/psdurco/espvocat-firmware-hermes/pulls)
+
 Firmware for the **ESP-VoCat** (Espressif ESP32-S3 voice kit, 1.85" 360×360 round
 touch LCD, ES7210 dual-mic array + ES8311 speaker, battery gauge) built for the
 [espvocat-hermes](https://github.com/psdurco/espvocat-hermes) bridge: a fully
