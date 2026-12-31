@@ -1,0 +1,20 @@
+# build output / deps fetched by ESP-IDF
+build/
+managed_components/
+sdkconfig.old
+dist/
+releases/
+.fw/
+tmp/
+components/
+.cache/
+*.pyc
+__pycache__/
+.env
+.vscode/
+.devcontainer/
+.DS_Store
+main/assets/lang_config.h
+main/mmap_generate_*.h
+mmap_generate_*.h
+*.bin
