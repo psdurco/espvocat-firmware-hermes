@@ -1971,6 +1971,23 @@ public:
             cJSON_AddNumberToObject(battery, "status_flags", d.status);
             cJSON_AddNumberToObject(battery, "op_status", d.op_status);
         }
+        // Diagnóstico do WiFi: o rótulo "weak" é só uma faixa; aqui vai o
+        // dBm real, canal e BSSID (para saber se pegou um nó distante da mesh).
+        cJSON* network = cJSON_GetObjectItem(root, "network");
+        if (cJSON_IsObject(network)) {
+            wifi_ap_record_t ap = {};
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                cJSON_AddNumberToObject(network, "rssi", ap.rssi);
+                cJSON_AddNumberToObject(network, "channel", ap.primary);
+                char bssid[18];
+                snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                         ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4],
+                         ap.bssid[5]);
+                cJSON_AddStringToObject(network, "bssid", bssid);
+            }
+            auto& wifi = WifiManager::GetInstance();
+            cJSON_AddStringToObject(network, "ip", wifi.GetIpAddress().c_str());
+        }
         char* out = cJSON_PrintUnformatted(root);
         std::string result = out != nullptr ? std::string(out) : base;
         if (out != nullptr) {
