@@ -40,15 +40,15 @@ firmware itself — no extra assets or fonts).
 
 | Feature | Details |
 |---|---|
-| **Server-side wake word** (`CONFIG_SERVER_WAKE_WORD`) | WakeNet is disabled; the device keeps its microphone uplink active while idle and the PC bridge detects the wake word with Whisper — **"Oi Hermes"**, "Hi Hermes", "Hola Hermes", "你好 Hermes". Touch also opens a conversation window. No WakeNet model needed, any language works. |
-| **Battery ring** | 8 thin segments hugging the edge of the round screen (`ceil(level/12.5%)` segments lit). Green while discharging; red when ≤ 25% (last two segments); all segments pulse light-red while charging on USB; turquoise when fully charged (same color as the volume bar). Fed 1×/s from the battery gauge. |
+| **Server-side wake word** (`CONFIG_SERVER_WAKE_WORD`) | WakeNet is disabled; the device keeps its microphone uplink active while idle and the PC bridge detects the wake word with Whisper — **"Oi Hermes"**, "Hi Hermes", "Hola Hermes", "你好 Hermes". The wake word is the primary interaction and never gets muted; a tap on the screen is just a shortcut that opens the conversation window. While idle the WiFi runs in `WIFI_PS_MAX_MODEM` (power save) and switches to performance only while a reply is playing. No WakeNet model needed, any language works. |
+| **Battery ring** | 8 very thin antialiased segments (2 px, rounded ends) hugging the edge of the round screen (`ceil(level/12.5%)` segments lit). Green while discharging; red when ≤ 25% (last two segments); all segments pulse light-red while charging on USB; turquoise when fully charged (same color as the volume bar). Fed 1×/s from the battery gauge. |
 | **Touch volume slider** | Always-visible bar below the eyes (in the "cat mouth" spot): drag to set 0–100% in 5% steps, applied live to the ES8311 and saved to NVS. While dragging, the firmware tells the bridge to pause voice barge-in so touching the bar never interrupts speech. |
-| **Full-screen touch menu** | **Double-tap** while the screen is awake opens a full-screen icon menu (replaces the face; volume bar hidden; battery ring stays). Icons: **Back**, **Settings** (gear), **Brightness** (sun: cycles 20/40/60/80/100% with a 5-dot level indicator), **Status** (battery %, charging state, volume toast), **Network** (SSID, IP, RSSI toast), **Firmware** (firmware + ESP-IDF version toast). |
+| **Full-screen touch menu** | **Double-tap** while the screen is awake opens a full-screen icon menu (replaces the face; volume bar hidden; battery ring stays). Icons: **Back**, **Settings** (gear), **Brightness** (sun: cycles 20/40/60/80/100% with a 5-dot level indicator), **Status** (battery %, charging state, volume toast — also re-synchronizes the battery gauge), **Network** (SSID, IP, RSSI toast), **Firmware** (firmware + ESP-IDF version toast). |
 | **Settings submenu** | **Back**, **Wi-Fi** (starts the setup AP and shows a QR code to join it + portal URL), **Language** (globe → page with flags for pt-BR, en-US, es-ES, zh-CN; the current language is outlined; Back returns to Settings). Double-tap inside the menu = Back. |
 | **Wi-Fi provisioning with QR** | Selecting Wi-Fi opens an AP `Xiaozhi-XXXX` (open network) and shows a `WIFI:T:nopass;S:Xiaozhi-XXXX;;` QR code on the screen while hiding the eyes; the captive portal at `192.168.4.1` saves your home network. Tap Back (shown over the QR) or double-tap to leave AP mode. |
-| **Touch to talk / hang up** | Single tap toggles conversation (interrupt while speaking; hang up while listening — microphone off until the next tap); a double-tap is recognized through a 320 ms tap window. |
+| **Touch to talk** | Single tap opens the conversation window (interrupt while speaking; a double-tap is recognized through a 320 ms tap window). A tap never turns the microphone off — the wake word keeps working. |
 | **Multilingual UI** | Custom toasts (status/network/firmware/"here I am"/sleep warning) and the menu are localized to PT-BR, EN-US, ES-ES, zh-CN (PT-BR is native; Chinese uses English text on screen because the built-in font is Latin, speech is handled by the bridge). Language is stored in NVS (`espvocat/language`) and synchronized with the bridge via `{"type":"language"}` messages. |
-| **Goodbye / mic off** | When the bridge closes the session ("tchau"), the firmware turns the microphone off (deaf) until the next touch. |
+| **Goodbye** | When the bridge closes the session ("tchau"), the device returns to idle and reconnects on its own; the wake word stays available. |
 | **OTA URL override** | `Custom OTA URL` in the device's web portal (NVS `wifi/ota_url`) lets a prebuilt image point at any PC bridge IP without rebuilding. |
 
 The stock xiaozhi features remain: Wi-Fi provisioning portal, OTA checks, MCP
@@ -133,8 +133,10 @@ troubleshooting are in [docs/BUILD.md](docs/BUILD.md).
 |---|---|
 | ![Settings menu](images/menu-settings.png) | ![Language menu](images/menu-languages.png) |
 
-- Battery ring: 8 segments (12.5% each). Discharging → green, ≤25% → red,
-  charging → pulsing light red, full → turquoise (same as volume slider).
+- Battery ring: 8 segments (12.5% each, 2 px wide with rounded/antialiased
+  ends). Discharging → green, ≤25% → red, charging → pulsing light red,
+  full → turquoise (same as volume slider). Tapping **Status** in the menu
+  re-synchronizes the gauge (OCV measurement) and shows the fresh value.
 - Volume slider: drag the bar below the eyes; 5% steps; saved in NVS.
 - Menu: double-tap the screen while awake; double-tap again (or the Back icon)
   goes back; Back in the language page returns to Settings.
@@ -145,7 +147,7 @@ troubleshooting are in [docs/BUILD.md](docs/BUILD.md).
 |---|---|
 | "Oi Hermes" / tap screen | Start talking (opens conversation window) |
 | Single tap while speaking | Interrupt answer and listen |
-| Single tap while listening | Hang up (microphone off until next tap) |
+| Single tap while idle/listening | Open/refresh the conversation window (mic stays on) |
 | Double tap (awake screen) | Open menu / Back inside the menu |
 | Drag bottom bar | Volume |
 | Settings → Wi-Fi | Start AP + QR provisioning; Back or double-tap exits |
@@ -161,7 +163,7 @@ main/                  firmware sources (xiaozhi-esp32) + ESPVOCAT additions
   display/emote_display.*       emote renderer hooks: battery ring, volume bar,
                                 menu overlay, Wi-Fi QR
   protocols/protocol.*          SendLanguage / SendBargeState messages
-  application.*                 server-wake idle, language sync, goodbye/mute
+  application.*                 server-wake idle, language sync, power save
 sdkconfig              project configuration (set CONFIG_OTA_URL to your PC)
 partitions/, docs/, scripts/   upstream files + flash/build helpers
 scripts/flash.sh       one-command flasher (downloads latest release assets)

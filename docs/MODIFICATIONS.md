@@ -15,11 +15,14 @@ the ESPVOCAT experience on the ESP-VoCat board:
 ## `main/application.*`
 
 - `StartServerWakeIdle()`: idle mode with VP enabled, WakeNet off, retries
-  channel reopen every 5 s; muted flag after touch-hang-up or server
-  `goodbye`.
-- Touch from idle sends `listen detect "toque"` (conversation window on the
-  bridge); touch while listening mutes the mic (VU stops, no auto-reconnect
-  until next touch); `goodbye` message handles server-initiated hang-up.
+  channel reopen every 5 s. Idle (and every turn end) keeps the WiFi in
+  `LOW_POWER` (`WIFI_PS_MAX_MODEM`); `speaking`/connect use `PERFORMANCE`.
+- Wake word is the primary interaction: the microphone is never muted. A touch
+  in idle only re-ensures the uplink and sends `listen detect "toque"` (opens
+  the conversation window on the bridge); the end of a reply (`tts stop`) goes
+  back to `idle` (server-wake listening) instead of staying in `listening`;
+  server `goodbye` just returns to `idle` and the bridge's close is re-opened
+  by the 5 s retry.
 - Language sync: device sends its current language on channel open, handles
   `{"type":"language","code":...}` (updates NVS/UI + toast), exposes
   `SendLanguage()`.
@@ -35,7 +38,8 @@ the ESPVOCAT experience on the ESP-VoCat board:
 
 - Hook in the emote flush callback rendering, in RGB565 directly into the
   panel buffer (no assets/fonts):
-  - **battery ring** (8 segments, 173–177 px radius, colors by state),
+  - **battery ring** (8 segments, 2 px wide at 175 px radius, antialiased
+    with rounded caps, colors by state),
   - **volume slider** capsule (turquoise fill, white knob, 5 dots logic),
   - **full-screen menu** drawn with primitives: main page (Back, Settings,
     Brightness, Status, Network, Firmware), Settings page (Back, Wi-Fi,
@@ -59,6 +63,12 @@ the ESPVOCAT experience on the ESP-VoCat board:
   persistence + `SendLanguage`.
 - Board constructor loads language from NVS; menu prevents screen sleep.
 - `esp_vocat_lang.h` lookup used for localized toasts.
+- Battery gauge (BQ27220) diagnostics every 30 s (`BATT soc=… v=… i=… rm/fcc/dc
+  cyc soh st op`) and extra fields in `get_device_status` (`voltage_mv`,
+  `current_ma`, `avg_current_ma`, `remaining_mah`, `full_charge_mah`,
+  `design_mah`, `cycles`, `soh`, `status_flags`, `op_status`).
+- Menu **Status** icon (battery) also resyncs the gauge: `OCV_CMD` (`Control()`
+  0x000C), waits for the measurement, re-reads and refreshes the ring/toast.
 
 ## `main/boards/espressif/esp-vocat/config.json`
 

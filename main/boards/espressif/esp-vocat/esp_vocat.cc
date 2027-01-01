@@ -19,6 +19,7 @@
 #include <esp_app_desc.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
+#include <cJSON.h>
 #include <wifi_manager.h>
 
 #define ESP_VOCAT_ENABLE_CAP_TOUCH_SENSOR (ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0))
@@ -315,13 +316,39 @@ static esp_err_t ReadPeripheralRegs(i2c_master_dev_handle_t device, uint8_t reg,
 
 class Charge : public I2cDevice {
 public:
+    struct Diag {
+        bool valid = false;
+        int soc = 0;
+        bool charging = false;
+        bool discharging = false;
+        int voltage_mv = 0;
+        int current_ma = 0;
+        int average_current_ma = 0;
+        int remaining_mah = 0;
+        int full_charge_mah = 0;
+        int design_mah = 0;
+        int cycles = 0;
+        int soh = 0;
+        uint16_t status = 0;
+        uint16_t op_status = 0;
+    };
+
+    static constexpr uint8_t kRegControl = 0x00;
     static constexpr uint8_t kRegVoltage = 0x08;
     static constexpr uint8_t kRegBatteryStatus = 0x0A;
     static constexpr uint8_t kRegCurrent = 0x0C;
-    static constexpr uint8_t kRegStateOfCharge = 0x2C;
+    static constexpr uint8_t kRegRemainingCapacity = 0x10;
+    static constexpr uint8_t kRegFullChargeCapacity = 0x12;
     static constexpr uint8_t kRegAverageCurrent = 0x14;
+    static constexpr uint8_t kRegCycleCount = 0x2A;
+    static constexpr uint8_t kRegStateOfCharge = 0x2C;
+    static constexpr uint8_t kRegStateOfHealth = 0x2E;
+    static constexpr uint8_t kRegOperationStatus = 0x3A;
+    static constexpr uint8_t kRegDesignCapacity = 0x3C;
     static constexpr int kChargingCurrentMa = 30;
     static constexpr uint16_t kBatteryStatusDsg = BIT0;
+    static constexpr uint16_t kBatteryStatusOcvcomp = BIT9;
+    static constexpr uint16_t kBatteryStatusOcvfail = BIT10;
 
     Charge(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr) {}
 
@@ -352,6 +379,43 @@ public:
         return true;
     }
 
+    bool GetDiagnostics(Diag& out) {
+        std::lock_guard<std::mutex> lock(sample_mutex_);
+        const int64_t now = esp_timer_get_time() / 1000;
+        if (!sample_valid_ || now - sample_at_ms_ > 10000)
+            return false;
+        out.valid = true;
+        out.soc = level_;
+        out.charging = charging_;
+        out.discharging = discharging_;
+        out.voltage_mv = voltage_mv_;
+        out.current_ma = current_ma_;
+        out.average_current_ma = average_current_ma_;
+        out.remaining_mah = remaining_mah_;
+        out.full_charge_mah = full_charge_mah_;
+        out.design_mah = design_mah_;
+        out.cycles = cycles_;
+        out.soh = soh_;
+        out.status = status_;
+        out.op_status = op_status_;
+        return true;
+    }
+
+    // Pedir ao gauge uma nova medição de OCV (Control() 0x000C). Não apaga
+    // aprendizado nem configuração; só é qualificada com corrente < C/20
+    // (senão o gauge marca [OCVFAIL] e mantém o SoC atual).
+    bool RequestOcv() {
+        const uint8_t lo[2] = {kRegControl, 0x0C};
+        const uint8_t hi[2] = {kRegControl + 1, 0x00};
+        esp_err_t err = i2c_master_transmit(i2c_device_, lo, sizeof(lo), 100);
+        vTaskDelay(pdMS_TO_TICKS(1));  // ≥66 µs entre pacotes (TRM 5.3)
+        if (err == ESP_OK) {
+            err = i2c_master_transmit(i2c_device_, hi, sizeof(hi), 100);
+        }
+        ESP_LOGI(TAG, "Battery OCV_CMD: %s", esp_err_to_name(err));
+        return err == ESP_OK;
+    }
+
     bool Update() {
         uint16_t level, status, average, current;
         if (!ReadWord(kRegStateOfCharge, level) || !ReadWord(kRegBatteryStatus, status) ||
@@ -359,18 +423,60 @@ public:
             level > 100)
             return false;
         ESP_ERROR_CHECK(temperature_sensor_get_celsius(temp_sensor, &tsens_value));
-        std::lock_guard<std::mutex> lock(sample_mutex_);
-        level_ = level;
-        discharging_ = (status & kBatteryStatusDsg) != 0;
-        // Current is a fallback: AverageCurrent can lag charger insertion.
-        charging_ = !discharging_ || static_cast<int16_t>(average) > kChargingCurrentMa ||
-                    static_cast<int16_t>(current) > kChargingCurrentMa;
-        sample_at_ms_ = esp_timer_get_time() / 1000;
-        sample_valid_ = true;
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        bool diag_due = false;
+        {
+            std::lock_guard<std::mutex> lock(sample_mutex_);
+            level_ = level;
+            status_ = status;
+            current_ma_ = static_cast<int16_t>(current);
+            average_current_ma_ = static_cast<int16_t>(average);
+            discharging_ = (status & kBatteryStatusDsg) != 0;
+            // Current is a fallback: AverageCurrent can lag charger insertion.
+            charging_ = !discharging_ || static_cast<int16_t>(average) > kChargingCurrentMa ||
+                        static_cast<int16_t>(current) > kChargingCurrentMa;
+            sample_at_ms_ = now_ms;
+            sample_valid_ = true;
+            if (now_ms - last_diag_ms_ >= 30000) {
+                last_diag_ms_ = now_ms;
+                diag_due = true;
+            }
+        }
+        if (diag_due) {
+            ReadDiagnostics();
+        }
         return true;
     }
 
 private:
+    void ReadDiagnostics() {
+        uint16_t v = 0, rm = 0, fcc = 0, dc = 0, cyc = 0, soh = 0, op = 0;
+        const bool ok = ReadWord(kRegVoltage, v) && ReadWord(kRegRemainingCapacity, rm) &&
+                        ReadWord(kRegFullChargeCapacity, fcc) && ReadWord(kRegDesignCapacity, dc) &&
+                        ReadWord(kRegCycleCount, cyc) && ReadWord(kRegStateOfHealth, soh) &&
+                        ReadWord(kRegOperationStatus, op);
+        if (!ok) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(sample_mutex_);
+            voltage_mv_ = v;
+            remaining_mah_ = rm;
+            full_charge_mah_ = fcc;
+            design_mah_ = dc;
+            cycles_ = cyc;
+            soh_ = soh;
+            op_status_ = op;
+        }
+        ESP_LOGI(TAG,
+                 "BATT soc=%d%% v=%umV i=%dmA avg=%dmA rm=%u fcc=%u dc=%u cyc=%u soh=%u "
+                 "st=0x%04x(ocv=%d%s fail=%d) op=0x%04x",
+                 level_, v, current_ma_, average_current_ma_, rm, fcc, dc, cyc, soh, status_,
+                 (status_ & kBatteryStatusOcvcomp) ? 1 : 0,
+                 (status_ & kBatteryStatusOcvcomp) ? "comp" : "", 
+                 (status_ & kBatteryStatusOcvfail) ? 1 : 0, op);
+    }
+
     std::mutex sample_mutex_;
     int level_ = 0;
     bool charging_ = false;
@@ -378,6 +484,17 @@ private:
     bool sample_valid_ = false;
     int64_t sample_at_ms_ = 0;
     int64_t next_error_log_ms_ = 0;
+    int64_t last_diag_ms_ = 0;
+    uint16_t status_ = 0;
+    uint16_t op_status_ = 0;
+    int voltage_mv_ = 0;
+    int current_ma_ = 0;
+    int average_current_ma_ = 0;
+    int remaining_mah_ = 0;
+    int full_charge_mah_ = 0;
+    int design_mah_ = 0;
+    int cycles_ = 0;
+    int soh_ = 0;
 };
 
 class Cst816s : public I2cDevice {
@@ -1066,6 +1183,19 @@ private:
         ESP_LOGI(TAG, "Status: %s", buf);
     }
 
+    // Botão de bateria do menu: força o gauge a refazer a medição de OCV
+    // (Control() 0x000C) — o SoC passa a refletir a carga real da célula —
+    // e reapresenta o status com o valor recém-lido.
+    void ResyncBatteryAndShowStatus() {
+        if (charge_ != nullptr) {
+            charge_->RequestOcv();
+            vTaskDelay(pdMS_TO_TICKS(600));  // QT ~165 ms + VMT/TMT
+            charge_->Update();
+            SyncBatteryRing();
+        }
+        ShowStatusInfo();
+    }
+
     void ShowVersionInfo() {
         if (display_ == nullptr) {
             return;
@@ -1190,7 +1320,7 @@ private:
                 CycleBrightness();
             } else if (hit(kCx[0], kCy[1])) {
                 CloseMenu();
-                ShowStatusInfo();
+                ResyncBatteryAndShowStatus();  // bateria: ressincroniza o gauge + status
             } else if (hit(kCx[1], kCy[1])) {
                 CloseMenu();
                 ShowNetworkInfo();
@@ -1737,6 +1867,44 @@ public:
             return false;
         }
         return charge_->GetSnapshot(level, charging, discharging);
+    }
+
+    // Acrescenta ao /device/status os números do gauge (tensão, corrente,
+    // capacidades) — usados para diagnóstico e para medir o consumo real.
+    virtual std::string GetDeviceStatusJson() override {
+        std::string base = WifiBoard::GetDeviceStatusJson();
+        Charge::Diag d;
+        if (charge_ == nullptr || !charge_->GetDiagnostics(d)) {
+            return base;
+        }
+        cJSON* root = cJSON_Parse(base.c_str());
+        if (root == nullptr) {
+            return base;
+        }
+        cJSON* battery = cJSON_GetObjectItem(root, "battery");
+        if (!cJSON_IsObject(battery)) {
+            battery = cJSON_AddObjectToObject(root, "battery");
+        }
+        if (battery != nullptr) {
+            cJSON_AddNumberToObject(battery, "soc", d.soc);
+            cJSON_AddNumberToObject(battery, "voltage_mv", d.voltage_mv);
+            cJSON_AddNumberToObject(battery, "current_ma", d.current_ma);
+            cJSON_AddNumberToObject(battery, "avg_current_ma", d.average_current_ma);
+            cJSON_AddNumberToObject(battery, "remaining_mah", d.remaining_mah);
+            cJSON_AddNumberToObject(battery, "full_charge_mah", d.full_charge_mah);
+            cJSON_AddNumberToObject(battery, "design_mah", d.design_mah);
+            cJSON_AddNumberToObject(battery, "cycles", d.cycles);
+            cJSON_AddNumberToObject(battery, "soh", d.soh);
+            cJSON_AddNumberToObject(battery, "status_flags", d.status);
+            cJSON_AddNumberToObject(battery, "op_status", d.op_status);
+        }
+        char* out = cJSON_PrintUnformatted(root);
+        std::string result = out != nullptr ? std::string(out) : base;
+        if (out != nullptr) {
+            cJSON_free(out);
+        }
+        cJSON_Delete(root);
+        return result;
     }
 };
 

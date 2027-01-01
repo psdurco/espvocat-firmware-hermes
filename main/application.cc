@@ -687,16 +687,13 @@ void Application::InitializeProtocol() {
                 });
             }
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
-            // despedida do servidor (tchau dito pelo usuário): desliga o
-            // microfone até o próximo toque (server-wake não religa sozinho)
+            // Despedida do servidor: a ponte fecha a sessão e o aparelho
+            // volta para o idle esperando a wake word. O microfone nunca
+            // fica mudo (wake word é o método principal de interação).
             Schedule([this]() {
-#ifdef CONFIG_SERVER_WAKE_WORD
-                server_wake_muted_ = true;
-#endif
-                if (protocol_ && protocol_->IsAudioChannelOpened()) {
-                    protocol_->CloseAudioChannel(false);
+                if (GetDeviceState() != kDeviceStateIdle) {
+                    SetDeviceState(kDeviceStateIdle);
                 }
-                SetDeviceState(kDeviceStateIdle);
             });
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
@@ -713,11 +710,17 @@ void Application::InitializeProtocol() {
                     // descarta audio ainda enfileirado (barge-in/interrupcao imediata)
                     audio_service_.ResetDecoder();
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+#ifdef CONFIG_SERVER_WAKE_WORD
+                        // Fim da resposta: volta para o idle com a wake word
+                        // escutando (sem exigir toque nenhum).
+                        SetDeviceState(kDeviceStateIdle);
+#else
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
+#endif
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -888,8 +891,18 @@ void Application::HandleToggleChatEvent() {
 
     if (state == kDeviceStateIdle) {
 #ifdef CONFIG_SERVER_WAKE_WORD
-        server_wake_muted_ = false;  // toque religa o microfone
-#endif
+        // A wake word (no servidor) é o método principal: o aparelho fica em
+        // idle com o microfone uplink ativo o tempo todo. O toque é só um
+        // atalho: garante a escuta ligada e abre a janela de conversa na
+        // ponte. Ele nunca desliga o microfone.
+        if (!protocol_->IsAudioChannelOpened() || !audio_service_.IsAudioProcessorRunning()) {
+            SetDeviceState(kDeviceStateConnecting);
+            Schedule([this]() { ContinueOpenAudioChannel(kListeningModeRealtime, true); });
+            return;
+        }
+        StartServerWakeIdle();
+        protocol_->SendWakeWordDetected("toque");
+#else
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -898,25 +911,17 @@ void Application::HandleToggleChatEvent() {
             return;
         }
         SetListeningMode(mode);
-#ifdef CONFIG_SERVER_WAKE_WORD
-        // wake word fica no servidor: o microfone já está ativo no idle, então
-        // avisa a ponte que o toque abriu a janela de conversa (sem "Hermes").
-        if (protocol_ && audio_service_.IsAudioProcessorRunning()) {
-            protocol_->SendWakeWordDetected("toque");
-        }
 #endif
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-#ifdef CONFIG_SERVER_WAKE_WORD
-        // toque durante a escuta = encerrar (desliga o microfone até o próximo toque)
-        server_wake_muted_ = true;
-#endif
+#ifndef CONFIG_SERVER_WAKE_WORD
         protocol_->CloseAudioChannel();
+#endif
     }
 }
 
-void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+void Application::ContinueOpenAudioChannel(ListeningMode mode, bool announce_touch) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
@@ -935,7 +940,17 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         }
     }
 
+#ifdef CONFIG_SERVER_WAKE_WORD
+    // Wake word no servidor: o estado de espera é o idle (mic ativo). O
+    // HandleStateChangedEvent(idle) agenda StartServerWakeIdle.
+    SetDeviceState(kDeviceStateIdle);
+    if (announce_touch) {
+        protocol_->SendWakeWordDetected("toque");
+    }
+#else
+    (void)announce_touch;
     SetListeningMode(mode);
+#endif
 }
 
 void Application::HandleStartListeningEvent() {
@@ -1115,14 +1130,12 @@ void Application::HandleStateChangedEvent() {
             }
 #if CONFIG_SERVER_WAKE_WORD
             if (new_state == kDeviceStateIdle) {
-                // Wake word fica com o servidor: mantém o mic uplink ativo,
-                // a menos que o usuário tenha "desligado" pelo toque ou tchau.
+                // Wake word é o método principal: o idle mantém o mic uplink
+                // ativo e o WiFi no modo de economia máxima (o rádio só
+                // acorda para transmitir e para o beacon DTIM).
+                board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 audio_service_.EnableWakeWordDetection(false);
-                if (server_wake_muted_) {
-                    audio_service_.EnableVoiceProcessing(false);
-                } else {
-                    Schedule([this]() { StartServerWakeIdle(); });
-                }
+                Schedule([this]() { StartServerWakeIdle(); });
             } else {
                 audio_service_.EnableVoiceProcessing(false);
             }
@@ -1157,6 +1170,10 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+#ifdef CONFIG_SERVER_WAKE_WORD
+            // TTS chegando em tempo real: WiFi em modo desempenho.
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+#endif
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
@@ -1275,7 +1292,7 @@ void Application::StartListeningAudio() {
 
 #if CONFIG_SERVER_WAKE_WORD
 void Application::StartServerWakeIdle() {
-    if (GetDeviceState() != kDeviceStateIdle || protocol_ == nullptr || server_wake_muted_) {
+    if (GetDeviceState() != kDeviceStateIdle || protocol_ == nullptr) {
         return;
     }
     listening_mode_ = GetDefaultListeningMode();
@@ -1288,6 +1305,10 @@ void Application::StartServerWakeIdle() {
     audio_service_.EnableWakeWordDetection(false);
     audio_service_.EnableVoiceProcessing(true);
     protocol_->SendStartListening(listening_mode_);
+    // Em idle ninguém está ouvindo TTS: WiFi em economia máxima (MAX_MODEM).
+    // O uplink do microfone continua (o rádio acorda para cada pacote).
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     ESP_LOGI(TAG, "server wake: microfone ativo no idle (%s)",
              listening_mode_ == kListeningModeRealtime ? "realtime" : "auto");
 }

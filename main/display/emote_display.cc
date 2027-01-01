@@ -141,24 +141,44 @@ void DrawVolumeOverlay(uint16_t* buf, int x0, int y0, int x1, int y1) {
     }
 }
 
-// ---- Anel de bateria: 8 arcos finos colados na borda do painel redondo ----
-// (desenhado no mesmo flush do overlay de volume; nada dos olhos/boca/horas)
+// Anel de bateria: 8 arcos finos (2 px = metade da versão anterior) colados
+// na borda do painel redondo, com antialiasing radial e angular e pontas
+// arredondadas — desenhado no mesmo flush do overlay de volume.
 std::atomic<int> s_batt_level{-1};  // -1 = sem leitura (escondido)
 std::atomic<int> s_batt_state{-1};  // 0 descarregando, 1 carregando, 2 cheio
 std::atomic<bool> s_batt_anim{false};
 esp_timer_handle_t s_batt_timer = nullptr;
 emote_handle_t s_batt_handle = nullptr;
 
-constexpr float kRingRIn2 = 173.0f * 173.0f;
-constexpr float kRingROut2 = 177.0f * 177.0f;
 constexpr float kRingCenter = 180.0f;
+constexpr float kRingRMid = 175.0f;       // eixo do anel (era 173..177 = 4 px)
+constexpr float kRingHalfWidth = 1.0f;    // 2 px de espessura total
 constexpr float kRingGapDeg = 8.0f;
+constexpr float kRingCapRadius = 0.9f;    // pontas arredondadas (quase meia-lua)
+constexpr float kRingRIn2 = 173.0f * 173.0f;  // descarte de chunks (com folga do AA)
+constexpr float kRingROut2 = 177.0f * 177.0f;
 
 inline uint16_t Pack565(int r, int g, int b) {
     r = r < 0 ? 0 : (r > 255 ? 255 : r);
     g = g < 0 ? 0 : (g > 255 ? 255 : g);
     b = b < 0 ? 0 : (b > 255 ? 255 : b);
     return static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+// mistura source-over em RGB565 (a = opacidade da cor do anel)
+inline uint16_t Blend565(uint16_t dst, uint16_t src, float a) {
+    if (a >= 0.999f) {
+        return src;
+    }
+    const int dr = (dst >> 11) & 0x1F, dg = (dst >> 5) & 0x3F, db = dst & 0x1F;
+    const int sr = (src >> 11) & 0x1F, sg = (src >> 5) & 0x3F, sb = src & 0x1F;
+    const int r = dr + static_cast<int>(lrintf((sr - dr) * a));
+    const int g = dg + static_cast<int>(lrintf((sg - dg) * a));
+    const int b = db + static_cast<int>(lrintf((sb - db) * a));
+    const int rc = r < 0 ? 0 : (r > 31 ? 31 : r);
+    const int gc = g < 0 ? 0 : (g > 63 ? 63 : g);
+    const int bc = b < 0 ? 0 : (b > 31 ? 31 : b);
+    return static_cast<uint16_t>((rc << 11) | (gc << 5) | bc);
 }
 
 void BatteryAnimTick(void* arg) {
@@ -200,7 +220,7 @@ void DrawBatteryRing(uint16_t* buf, int x0, int y0, int x1, int y1) {
         return;
     }
 
-    // pula chunks que não tocam a coroa circular (173..177 px do centro)
+    // pula chunks que não tocam a coroa circular (~173..177 px do centro)
     float dx_min = x0 > kRingCenter ? x0 - kRingCenter
                   : (x1 - 1 < kRingCenter ? kRingCenter - (x1 - 1) : 0.0f);
     float dy_min = y0 > kRingCenter ? y0 - kRingCenter
@@ -216,7 +236,8 @@ void DrawBatteryRing(uint16_t* buf, int x0, int y0, int x1, int y1) {
         return;
     }
 
-    const uint16_t native = __builtin_bswap16(color);
+    constexpr float kDeg2Rad = 0.0174532925f;
+    constexpr float kHalfArcDeg = 22.5f - kRingGapDeg * 0.5f;
     const int stride = x1 - x0;
     for (int py = y0; py < y1; ++py) {
         float dy = py + 0.5f - kRingCenter;
@@ -235,11 +256,30 @@ void DrawBatteryRing(uint16_t* buf, int x0, int y0, int x1, int y1) {
             if (seg >= lit) {
                 continue;
             }
-            float within = ang - seg * 45.0f;
-            if (within < kRingGapDeg * 0.5f || within > 45.0f - kRingGapDeg * 0.5f) {
+            const float r = sqrtf(d2);
+            // distância (px) ao longo do arco a partir do centro da seção
+            float arc_x = fabsf((ang - seg * 45.0f - 22.5f) * kDeg2Rad * r);
+            const float half_len = kHalfArcDeg * kDeg2Rad * r;
+            // rounded box (com pontas arredondadas) em coordenadas locais
+            const float rr = kRingCapRadius;
+            float qx = arc_x - (half_len - rr);
+            float qy = fabsf(r - kRingRMid) - (kRingHalfWidth - rr);
+            if (qx > 1.5f || qy > 1.5f) {
                 continue;
             }
-            row[px - x0] = native;
+            float mx = qx > 0.0f ? qx : 0.0f;
+            float my = qy > 0.0f ? qy : 0.0f;
+            float d = fminf(fmaxf(qx, qy), 0.0f) + sqrtf(mx * mx + my * my) - rr;
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) {
+                continue;
+            }
+            if (cov > 1.0f) {
+                cov = 1.0f;
+            }
+            uint16_t* cell = &row[px - x0];
+            uint16_t dst = __builtin_bswap16(*cell);
+            *cell = __builtin_bswap16(Blend565(dst, color, cov));
         }
     }
 }

@@ -122,7 +122,6 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
 #if CONFIG_SERVER_WAKE_WORD
     void StartServerWakeIdle();
-    bool server_wake_muted_ = false;  // toque/tchau desligou o mic até novo toque
 #endif
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
@@ -176,7 +175,7 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
-    void ContinueOpenAudioChannel(ListeningMode mode);
+    void ContinueOpenAudioChannel(ListeningMode mode, bool announce_touch = false);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
