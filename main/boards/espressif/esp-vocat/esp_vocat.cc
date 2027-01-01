@@ -538,6 +538,13 @@ public:
         return true;
     }
 
+    // Solta um toque preso (leitura I2C que falhou na borda de release):
+    // sem isso o próximo toque vira HOLD e a tela para de responder.
+    void ForceRelease() {
+        was_touched_ = false;
+        tp_.num = 0;
+    }
+
     const TouchPoint_t& GetTouchPoint() { return tp_; }
 
     TouchEvent CheckTouchEvent() {
@@ -1185,13 +1192,11 @@ private:
 
     // Botão de bateria do menu: força o gauge a refazer a medição de OCV
     // (Control() 0x000C) — o SoC passa a refletir a carga real da célula —
-    // e reapresenta o status com o valor recém-lido.
+    // e mostra o status. Não bloqueia a task de toque: o worker da bateria
+    // relê o gauge (≤2 s) e o anel se atualiza sozinho.
     void ResyncBatteryAndShowStatus() {
         if (charge_ != nullptr) {
             charge_->RequestOcv();
-            vTaskDelay(pdMS_TO_TICKS(600));  // QT ~165 ms + VMT/TMT
-            charge_->Update();
-            SyncBatteryRing();
         }
         ShowStatusInfo();
     }
@@ -1404,14 +1409,41 @@ private:
         int pending_x = 0, pending_y = 0;
         bool possible_double = false;
         bool press_consumed = false;
+        bool pressed = false;
+        int read_fail = 0;
         int64_t press_ms = 0;
         int press_x = 0, press_y = 0;
+
+        auto handle_release = [&](int64_t now_u) {
+            pressed = false;
+            if (press_consumed) {
+                return;
+            }
+            const int64_t dur = now_u - press_ms;
+            if (dur < 20 || dur > 600) {
+                possible_double = false;
+                return;
+            }
+            if (possible_double) {
+                possible_double = false;
+                board.HandleDoubleTap();
+                return;
+            }
+            pending_tap = true;
+            pending_deadline = now_u + kDoubleTapWindowMs;
+            pending_x = press_x;
+            pending_y = press_y;
+        };
 
         while (true) {
             TickType_t wait = portMAX_DELAY;
             if (pending_tap) {
                 int64_t left = pending_deadline - esp_timer_get_time() / 1000;
                 wait = left > 0 ? pdMS_TO_TICKS(left) : 0;
+            } else if (pressed) {
+                // Polling de segurança: se a borda de release se perder (ou a
+                // leitura I2C falhar naquele instante) o toque não fica preso.
+                wait = pdMS_TO_TICKS(60);
             }
             bool got = touchpad->WaitForTouchEvent(wait);
             const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -1419,11 +1451,41 @@ private:
                 if (pending_tap && now_ms >= pending_deadline) {
                     pending_tap = false;
                     board.HandleSingleTap(pending_x, pending_y);
+                    continue;
+                }
+                if (pressed) {
+                    if (touchpad->UpdateTouchPoint()) {
+                        read_fail = 0;
+                        if (touchpad->CheckTouchEvent() == Cst816s::TOUCH_RELEASE) {
+                            handle_release(now_ms);
+                        }
+                    } else if (++read_fail >= 3) {
+                        // sem leitura confiável: solta o toque para não travar
+                        read_fail = 0;
+                        pressed = false;
+                        pending_tap = false;
+                        possible_double = false;
+                        touchpad->ForceRelease();
+                        ESP_LOGW(TAG, "Touch: leitura falhou, toque liberado");
+                    }
                 }
                 continue;
             }
+            read_fail = 0;
             ESP_LOGD(TAG, "Touch event, TP_PIN_NUM_INT: %d", gpio_get_level(TP_PIN_NUM_INT));
-            if (!touchpad->UpdateTouchPoint()) {
+            bool read_ok = false;
+            for (int attempt = 0; attempt < 3 && !(read_ok = touchpad->UpdateTouchPoint());
+                 ++attempt) {
+                vTaskDelay(pdMS_TO_TICKS(4));
+            }
+            if (!read_ok) {
+                if (pressed) {
+                    pressed = false;
+                    pending_tap = false;
+                    possible_double = false;
+                    touchpad->ForceRelease();
+                    ESP_LOGW(TAG, "Touch: leitura falhou no evento, toque liberado");
+                }
                 continue;
             }
             auto touch_event = touchpad->CheckTouchEvent();
@@ -1442,29 +1504,14 @@ private:
                     board.HandleVolumeSliderDrag(touchpad);
                     continue;
                 }
+                pressed = true;
                 // segundo toque dentro da janela de duplo toque
                 if (pending_tap && now_ms <= pending_deadline) {
                     pending_tap = false;
                     possible_double = true;
                 }
             } else if (touch_event == Cst816s::TOUCH_RELEASE) {
-                if (press_consumed) {
-                    continue;
-                }
-                const int64_t dur = now_ms - press_ms;
-                if (dur < 20 || dur > 600) {
-                    possible_double = false;
-                    continue;
-                }
-                if (possible_double) {
-                    possible_double = false;
-                    board.HandleDoubleTap();
-                    continue;
-                }
-                pending_tap = true;
-                pending_deadline = now_ms + kDoubleTapWindowMs;
-                pending_x = press_x;
-                pending_y = press_y;
+                handle_release(now_ms);
             }
         }
     }
