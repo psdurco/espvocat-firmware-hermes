@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <cmath>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
@@ -85,10 +86,23 @@ void AudioService::Initialize(AudioCodec* codec) {
     audio_engine_ = std::make_unique<LiteAudioEngine>();
 #endif
     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        // Energia do quadro (RMS) como reserva do VAD do AFE: com o uplink
+        // retido em silêncio (server-wake), fala baixa que o VAD não marca
+        // ainda precisa abrir o gate e chegar à ponte.
+        if (!data.empty()) {
+            int64_t sum = 0;
+            for (int16_t s : data) {
+                sum += static_cast<int64_t>(s) * s;
+            }
+            const float rms = sqrtf(static_cast<float>(sum) / data.size());
+            if (rms >= 180.0f) {
+                loud_until_ms_.store(esp_timer_get_time() / 1000 + 700);
+            }
+        }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
-        voice_detected_ = speaking;
+        voice_detected_.store(speaking);
         if (callbacks_.on_vad_change) {
             callbacks_.on_vad_change(speaking);
         }

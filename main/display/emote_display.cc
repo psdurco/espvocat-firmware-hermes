@@ -726,6 +726,7 @@ EmoteDisplay::EmoteDisplay(const esp_lcd_panel_handle_t panel,
                            const esp_lcd_panel_io_handle_t panel_io, const int width,
                            const int height) {
     emote_handle_ = InitializeEmote(panel, width, height);
+    panel_ = panel;
     s_batt_handle = emote_handle_;
 
     const esp_lcd_panel_io_callbacks_t cbs = {
@@ -815,9 +816,12 @@ void EmoteDisplay::UpdateStatusBar(bool update_all) {
 
 void EmoteDisplay::SetPowerSaveMode(bool on) {
     ESP_LOGI(TAG, "SetPowerSaveMode: %s", on ? "ON" : "OFF");
-    if (!emote_handle_) {
+    if (emote_handle_ == nullptr || panel_ == nullptr) {
         return;
     }
+    // tela apagada: DISPOFF no painel (para de dirigir a matriz); o GRAM
+    // mantém o último quadro e volta com DISPON, sem reinit.
+    esp_lcd_panel_disp_on_off(panel_, !on);
 }
 
 void EmoteDisplay::SetVolumeSlider(int level, bool visible) {

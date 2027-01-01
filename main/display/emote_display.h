@@ -55,6 +55,7 @@ private:
     virtual void Unlock() override;
 
     emote_handle_t emote_handle_ = nullptr;
+    esp_lcd_panel_handle_t panel_ = nullptr;
 };
 
 }  // namespace emote

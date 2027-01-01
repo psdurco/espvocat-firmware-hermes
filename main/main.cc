@@ -9,6 +9,10 @@
 
 #include "application.h"
 
+#if CONFIG_PM_ENABLE
+#include <esp_pm.h>
+#endif
+
 #define TAG "main"
 
 extern "C" void app_main(void)
@@ -21,6 +25,18 @@ extern "C" void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+#if CONFIG_PM_ENABLE
+    // Dynamic frequency scaling (80..240 MHz): o CPU cai para 80 MHz nos
+    // intervalos ociosos e volta a 240 MHz quando precisa. Sem light sleep
+    // para não atrapalhar o timing do I2S/AFE.
+    esp_pm_config_t pm_config = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 80,
+        .light_sleep_enable = false,
+    };
+    ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
+#endif
 
     // Initialize and run the application
     auto& app = Application::GetInstance();

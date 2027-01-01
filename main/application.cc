@@ -264,13 +264,14 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                if (!SendUplinkPacket(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
                     // turn deadlocks the whole audio input pipeline, as no new
                     // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
                     while (audio_service_.PopPacketFromSendQueue())
                         ;
+                    uplink_hold_.clear();
                     break;
                 }
             }
@@ -308,6 +309,18 @@ void Application::Run() {
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
 #if CONFIG_SERVER_WAKE_WORD
+            // Escuta sem fala: volta ao idle para a tela poder dormir e o
+            // desenho da "escuta" (VU) parar (a wake word continua ativa).
+            if (GetDeviceState() == kDeviceStateListening) {
+                if (audio_service_.IsVoiceDetected()) {
+                    listening_silence_ticks_ = 0;
+                } else if (++listening_silence_ticks_ >= 30) {
+                    listening_silence_ticks_ = 0;
+                    SetDeviceState(kDeviceStateIdle);
+                }
+            } else {
+                listening_silence_ticks_ = 0;
+            }
             // sem wake word local: se o canal caiu, tenta reabrir e voltar a ouvir
             if (clock_ticks_ % 5 == 0 && GetDeviceState() == kDeviceStateIdle &&
                 protocol_ != nullptr && !protocol_->IsAudioChannelOpened()) {
@@ -711,9 +724,17 @@ void Application::InitializeProtocol() {
                     audio_service_.ResetDecoder();
                     if (GetDeviceState() == kDeviceStateSpeaking) {
 #ifdef CONFIG_SERVER_WAKE_WORD
-                        // Fim da resposta: volta para o idle com a wake word
-                        // escutando (sem exigir toque nenhum).
-                        SetDeviceState(kDeviceStateIdle);
+                        if (listen_after_abort_) {
+                            // toque interrompeu a fala: volta a escutar (VU),
+                            // não vai para o idle como se fosse "tchau"
+                            listen_after_abort_ = false;
+                            SetDeviceState(kDeviceStateListening);
+                        } else {
+                            // fim normal da resposta: volta ao idle com a wake
+                            // word escutando (a tela pode dormir; a janela da
+                            // ponte continua valendo por ~45 s)
+                            SetDeviceState(kDeviceStateIdle);
+                        }
 #else
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -891,17 +912,18 @@ void Application::HandleToggleChatEvent() {
 
     if (state == kDeviceStateIdle) {
 #ifdef CONFIG_SERVER_WAKE_WORD
-        // A wake word (no servidor) é o método principal: o aparelho fica em
-        // idle com o microfone uplink ativo o tempo todo. O toque é só um
-        // atalho: garante a escuta ligada e abre a janela de conversa na
-        // ponte. Ele nunca desliga o microfone.
+        // Wake word (no servidor) é o método principal e o idle já mantém o
+        // microfone ativo. O toque abre a escuta como antes: bip + VU na
+        // tela (estado listening) e janela de conversa na ponte, sem fala
+        // nenhuma da ponte (quem responde é o usuário, falando depois).
+        ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened() || !audio_service_.IsAudioProcessorRunning()) {
             SetDeviceState(kDeviceStateConnecting);
-            Schedule([this]() { ContinueOpenAudioChannel(kListeningModeRealtime, true); });
+            Schedule([this, mode]() { ContinueOpenAudioChannel(mode, true); });
             return;
         }
-        StartServerWakeIdle();
-        protocol_->SendWakeWordDetected("toque");
+        play_popup_on_listening_ = true;
+        SetListeningMode(mode);
 #else
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
@@ -913,9 +935,20 @@ void Application::HandleToggleChatEvent() {
         SetListeningMode(mode);
 #endif
     } else if (state == kDeviceStateSpeaking) {
+#ifdef CONFIG_SERVER_WAKE_WORD
+        // toque durante a fala = interromper e voltar a escutar (VU), não "tchau"
+        listen_after_abort_ = true;
+#endif
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-#ifndef CONFIG_SERVER_WAKE_WORD
+#ifdef CONFIG_SERVER_WAKE_WORD
+        // toque durante a escuta = encerrar a janela ("tchau"), mas o
+        // microfone continua ativo para a wake word.
+        if (protocol_) {
+            protocol_->SendStopListening();
+        }
+        SetDeviceState(kDeviceStateIdle);
+#else
         protocol_->CloseAudioChannel();
 #endif
     }
@@ -941,11 +974,15 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode, bool announce_tou
     }
 
 #ifdef CONFIG_SERVER_WAKE_WORD
-    // Wake word no servidor: o estado de espera é o idle (mic ativo). O
-    // HandleStateChangedEvent(idle) agenda StartServerWakeIdle.
-    SetDeviceState(kDeviceStateIdle);
     if (announce_touch) {
-        protocol_->SendWakeWordDetected("toque");
+        // toque enquanto o canal reabria: entra em escuta (bip + VU), como
+        // se tivesse sido tocado no idle
+        play_popup_on_listening_ = true;
+        SetListeningMode(mode);
+    } else {
+        // Wake word no servidor: o estado de espera é o idle (mic ativo). O
+        // HandleStateChangedEvent(idle) agenda StartServerWakeIdle.
+        SetDeviceState(kDeviceStateIdle);
     }
 #else
     (void)announce_touch;
@@ -1135,6 +1172,9 @@ void Application::HandleStateChangedEvent() {
                 // acorda para transmitir e para o beacon DTIM).
                 board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 audio_service_.EnableWakeWordDetection(false);
+                // Sem playback no idle não há eco para cancelar: AEC desligado
+                // poupa CPU no AFE (é religado ao falar, para o barge-in).
+                audio_service_.EnableDeviceAec(false);
                 Schedule([this]() { StartServerWakeIdle(); });
             } else {
                 audio_service_.EnableVoiceProcessing(false);
@@ -1152,6 +1192,9 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+#ifdef CONFIG_SERVER_WAKE_WORD
+            audio_service_.EnableDeviceAec(false);  // escutando: sem playback, sem AEC
+#endif
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1171,8 +1214,10 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 #ifdef CONFIG_SERVER_WAKE_WORD
-            // TTS chegando em tempo real: WiFi em modo desempenho.
+            // TTS chegando em tempo real: WiFi em modo desempenho e AEC
+            // ligado (necessário para o barge-in por voz durante a fala).
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            audio_service_.EnableDeviceAec(aec_mode_ == kAecOnDeviceSide);
 #endif
 
             if (listening_mode_ != kListeningModeRealtime) {
@@ -1289,6 +1334,65 @@ void Application::StartListeningAudio() {
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
     }
 }
+
+#if CONFIG_SERVER_WAKE_WORD
+// Server-wake: em silêncio o uplink do microfone não precisa ir pela rede.
+// Os pacotes ficam retidos num buffer curto (pre-roll) e sobem quando o VAD
+// do AFE ouve voz — e por ~1,2 s depois dela, para o VAD da ponte fechar a
+// frase. Assim o rádio pode dormir (WIFI_PS_MAX_MODEM) em vez de transmitir
+// 16 pacotes por segundo de silêncio. Devolve false quando o envio falhou.
+bool Application::SendUplinkPacket(std::unique_ptr<AudioStreamPacket> packet) {
+    if (protocol_ == nullptr) {
+        return true;
+    }
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    const auto state = GetDeviceState();
+    const bool hold = (state == kDeviceStateIdle || state == kDeviceStateListening);
+
+    if (!hold) {
+        // falando / barge-in: manda tudo em ordem (inclusive o que estava retido)
+        while (!uplink_hold_.empty()) {
+            if (!protocol_->SendAudio(std::move(uplink_hold_.front()))) {
+                return false;
+            }
+            uplink_hold_.pop_front();
+        }
+    } else {
+        if (audio_service_.IsVoiceDetected()) {
+            uplink_hold_until_ms_ = now_ms + 1200;
+        }
+        if (now_ms < uplink_hold_until_ms_) {
+            while (!uplink_hold_.empty()) {
+                if (!protocol_->SendAudio(std::move(uplink_hold_.front()))) {
+                    return false;
+                }
+                uplink_hold_.pop_front();
+            }
+        } else {
+            constexpr size_t kMaxHold = 25;  // ~1,5 s de pre-roll (60 ms por pacote)
+            uplink_hold_.push_back(std::move(packet));
+            while (uplink_hold_.size() > kMaxHold) {
+                uplink_hold_.pop_front();
+            }
+            // keepalive: 1 pacote a cada 15 s mantém a sessão ativa (o canal
+            // cai por timeout sem tráfego) — nada mais vai pela rede.
+            if (!uplink_hold_.empty() && now_ms - uplink_last_sent_ms_ >= 15000) {
+                if (!protocol_->SendAudio(std::move(uplink_hold_.front()))) {
+                    return false;
+                }
+                uplink_hold_.pop_front();
+                uplink_last_sent_ms_ = now_ms;
+            }
+            return true;
+        }
+    }
+    if (!protocol_->SendAudio(std::move(packet))) {
+        return false;
+    }
+    uplink_last_sent_ms_ = now_ms;
+    return true;
+}
+#endif
 
 #if CONFIG_SERVER_WAKE_WORD
 void Application::StartServerWakeIdle() {

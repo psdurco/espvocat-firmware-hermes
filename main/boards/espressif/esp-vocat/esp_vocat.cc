@@ -665,6 +665,9 @@ private:
         idle_seconds_ = 0;
         sleep_countdown_ = 0;
         idle_mood_index_ = 0;
+        if (display_ != nullptr) {
+            display_->SetPowerSaveMode(false);  // DISPON no painel
+        }
         if (backlight_ != nullptr) {
             backlight_->RestoreBrightness();
         }
@@ -690,22 +693,25 @@ private:
     }
 
     void HandleIdleUiTick() {
-        // slider de volume sempre visível, sincronizado com o volume real
-        SyncVolumeSlider();
-        // anel de bateria na borda da tela (8 seções de 12,5%)
-        SyncBatteryRing();
         // menu ou QR do modo AP aberto: não deixa a tela dormir
         auto& app = Application::GetInstance();
         const bool idle = (app.GetDeviceState() == kDeviceStateIdle);
-        if (menu_page_ >= 0 || ap_qr_active_) {
-            idle_seconds_ = 0;
-            sleep_countdown_ = 0;
-            return;
-        }
         if (screen_sleeping_) {
             if (!idle) {
                 WakeScreenIfSleeping();
             }
+            // Tela apagada (e idle): não redesenha overlay nenhum — o painel
+            // está com DISPOFF e o emote parado; nada de acordar o QSPI/PSRAM
+            // a cada segundo por causa do anel/slider.
+            return;
+        }
+        // slider de volume sempre visível, sincronizado com o volume real
+        SyncVolumeSlider();
+        // anel de bateria na borda da tela (8 seções de 12,5%)
+        SyncBatteryRing();
+        if (menu_page_ >= 0 || ap_qr_active_) {
+            idle_seconds_ = 0;
+            sleep_countdown_ = 0;
             return;
         }
         if (!idle) {
@@ -718,7 +724,10 @@ private:
             if (--sleep_countdown_ <= 0) {
                 screen_sleeping_ = true;
                 if (display_ != nullptr) {
-                    display_->SetEmotion("sleepy");
+                    // emoção estática (loop=false): a animação "sleepy" rodava
+                    // a 20 fps para sempre, com o backlight já apagado
+                    display_->SetEmotion("idle");
+                    display_->SetPowerSaveMode(true);  // DISPOFF no painel
                 }
                 if (backlight_ != nullptr) {
                     backlight_->SetBrightness(0);
@@ -807,6 +816,23 @@ private:
         if (!battery_status_initialized_) {
             was_charging_ = charging;
             battery_status_initialized_ = true;
+        }
+
+        // Tensão como rede de segurança: o SoC do gauge pode continuar alto
+        // enquanto a célula já está abaixo de 3,5 V (sob carga), e o aviso de
+        // bateria baixa só chegava depois que o aparelho já tinha morrido.
+        Charge::Diag diag;
+        if (!charging && charge_->GetDiagnostics(diag) && diag.voltage_mv > 0) {
+            if (diag.voltage_mv <= 3300) {
+                level = std::min(level, 2);
+            } else if (diag.voltage_mv <= 3450) {
+                level = std::min(level, 5);
+            } else if (diag.voltage_mv <= 3550) {
+                level = std::min(level, 10);
+            }
+            if (diag.voltage_mv <= 3450) {
+                ESP_LOGW(TAG, "Battery LOW by voltage: %dmV (soc=%d%%)", diag.voltage_mv, level);
+            }
         }
 
         if (charging && !was_charging_) {
