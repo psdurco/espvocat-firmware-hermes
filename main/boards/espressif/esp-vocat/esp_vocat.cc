@@ -30,9 +30,10 @@
 #include <esp_lcd_st77916.h>
 #include <cstdlib>
 #include "bmi270_api.h"
-#include "esp_lcd_touch_cst816s.h"
+#include <esp_lcd_touch_cst816s.h>
 #include "i2c_bus.h"
 #include "i2c_device.h"
+#include "settings.h"
 #include "touch.h"
 
 #if ESP_VOCAT_ENABLE_CAP_TOUCH_SENSOR
@@ -629,7 +630,7 @@ private:
     int sleep_countdown_ = 0;
     int idle_mood_index_ = 0;
     bool screen_sleeping_ = false;
-    static constexpr int kIdleSleepSeconds = 600;      // 10 min ocioso -> apaga tela
+    static constexpr int kIdleSleepSeconds = 300;      // 5 min ocioso -> apaga tela
     static constexpr int kIdleAlertLeadSeconds = 6;    // alerta na tela antes de apagar
     static constexpr int kIdleMoodPeriodSeconds = 12;  // troca a expressão ociosa
     bool bmi270_ready_ = false;
@@ -1166,11 +1167,67 @@ private:
         if (menu_page_ == 3) {
             menu_page_ = 1;  // pagina de idiomas volta para configuracoes
             UpdateMenuOverlay();
-        } else if (menu_page_ == 1) {
-            menu_page_ = 0;
+        } else if (menu_page_ == 4 || menu_page_ == 1) {
+            menu_page_ = 0;  // brilho / configuracoes voltam ao menu principal
             UpdateMenuOverlay();
         } else {
             CloseMenu();
+        }
+    }
+
+    // ---- Slider de brilho (pagina 4 do menu) ----
+    // Trilho desenhado em EmoteDisplay (x 70..290, y 174..202); zona de toque
+    // maior para facilitar o dedo. Passos de 5% (10..100 — nunca 0, que
+    // apagaria a tela e deixaria o menu invisivel).
+    static bool MenuBrightnessSliderHit(int x, int y) {
+        return x >= 50 && x <= 312 && y >= 148 && y <= 222;
+    }
+
+    static int BrightnessStepFromTouchX(int x) {
+        int v = (x - 70) * 100 / (290 - 70);
+        if (v < 10) v = 10;
+        if (v > 100) v = 100;
+        return (v + 2) / 5 * 5;
+    }
+
+    void PersistBrightness(int value) {
+        Settings settings("display", true);
+        settings.SetInt("brightness", value);
+    }
+
+    void HandleMenuBrightnessDrag(Cst816s* touchpad) {
+        if (backlight_ == nullptr) {
+            return;
+        }
+        int last_step = -1;
+        while (true) {
+            if (!touchpad->UpdateTouchPoint()) {
+                vTaskDelay(pdMS_TO_TICKS(25));
+                continue;
+            }
+            touchpad->CheckTouchEvent();  // mantém was_touched_ coerente
+            const auto& tp = touchpad->GetTouchPoint();
+            if (tp.num <= 0) {
+                break;  // soltou
+            }
+            int step = BrightnessStepFromTouchX(tp.x);
+            if (step != last_step) {
+                last_step = step;
+                backlight_->SetBrightness(static_cast<uint8_t>(step), false);
+                if (display_ != nullptr) {
+                    display_->SetMenuState(menu_page_, step);  // slider + % na hora
+                }
+                ESP_LOGI(TAG, "Brilho touch: %d%%", step);
+            }
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+        if (last_step >= 0) {
+            PersistBrightness(last_step);
+            if (display_ != nullptr) {
+                display_->SetMenuState(menu_page_, last_step);  // valor final exato
+            }
+        } else {
+            UpdateMenuOverlay();
         }
     }
 
@@ -1351,7 +1408,8 @@ private:
                 menu_page_ = 1;
                 UpdateMenuOverlay();  // engrenagem -> configuracoes
             } else if (hit(kCx[2], kCy[0])) {
-                CycleBrightness();
+                menu_page_ = 4;  // brilho: pagina com slider + %
+                UpdateMenuOverlay();
             } else if (hit(kCx[0], kCy[1])) {
                 CloseMenu();
                 ResyncBatteryAndShowStatus();  // bateria: ressincroniza o gauge + status
@@ -1383,6 +1441,10 @@ private:
                 SelectLanguage(EspVocatLang::ES);
             } else if (hit(kCx[1], kCy[1])) {
                 SelectLanguage(EspVocatLang::ZH);
+            }
+        } else if (menu_page_ == 4) {
+            if (hit(kCx[0], kCy[0])) {
+                MenuBack();  // botao voltar -> menu principal
             }
         }
     }
@@ -1525,6 +1587,14 @@ private:
                 press_x = tp.x;
                 press_y = tp.y;
                 press_consumed = false;
+                // Arrastar o slider de brilho (pagina de brilho do menu)
+                if (board.menu_page_ == 4 && MenuBrightnessSliderHit(tp.x, tp.y)) {
+                    press_consumed = true;
+                    pending_tap = false;
+                    possible_double = false;
+                    board.HandleMenuBrightnessDrag(touchpad);
+                    continue;
+                }
                 // Arrastar o slider de volume (fora do menu): consome o gesto
                 if (board.menu_page_ < 0 && !board.ap_qr_active_ && VolumeSliderHit(tp.x, tp.y)) {
                     press_consumed = true;

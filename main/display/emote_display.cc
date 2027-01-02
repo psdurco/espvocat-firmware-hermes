@@ -641,6 +641,77 @@ void MRoundRectBorder(MenuDraw& d, int cx, int cy, float half, float rad, float 
     }
 }
 
+// Numeral de 7 segmentos (para o valor de brilho em %).
+void MDigit7(MenuDraw& d, int digit, int cx, int cy, int w, int h, int t, uint16_t color) {
+    static const uint8_t seg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+    if (digit < 0 || digit > 9) {
+        return;
+    }
+    const float x0 = cx - w / 2.0f, x1 = cx + w / 2.0f;
+    const float y0 = cy - h / 2.0f, y1 = cy + h / 2.0f, ym = cy;
+    const float ht = t / 2.0f;
+    auto hseg = [&](float y) { MRoundRect(d, cx, y, w / 2.0f, ht, ht, color); };
+    auto vseg = [&](float x, float ya, float yb) {
+        MRoundRect(d, x, (ya + yb) / 2.0f, ht, (yb - ya) / 2.0f + ht, ht, color);
+    };
+    const uint8_t m = seg[digit];
+    if (m & 0x01) hseg(y0);          // a
+    if (m & 0x02) vseg(x1, y0, ym);  // b
+    if (m & 0x04) vseg(x1, ym, y1);  // c
+    if (m & 0x08) hseg(y1);          // d
+    if (m & 0x10) vseg(x0, ym, y1);  // e
+    if (m & 0x20) vseg(x0, y0, ym);  // f
+    if (m & 0x40) hseg(ym);          // g
+}
+
+// "NN%" / "100%" em digitos de 7 segmentos, centralizado em (cx, cy).
+void DrawPercentValue(MenuDraw& d, int value, int cx, int cy) {
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    const int w = 15, h = 30, t = 4, gap = 6, pw = 18;
+    int digits[3];
+    int n = 0;
+    if (value >= 100) {
+        digits[n++] = 1;
+        digits[n++] = 0;
+        digits[n++] = 0;
+    } else {
+        digits[n++] = value / 10;
+        digits[n++] = value % 10;
+    }
+    const int total = n * w + (n - 1) * gap + gap + pw;
+    const int start = cx - total / 2;
+    for (int i = 0; i < n; ++i) {
+        MDigit7(d, digits[i], start + i * (w + gap) + w / 2, cy, w, h, t, kMenuGlyphColor);
+    }
+    const int pcx = start + n * (w + gap) + pw / 2;
+    MDisc(d, pcx - 5.0f, cy - 9.0f, 3.2f, kMenuGlyphColor);
+    MDisc(d, pcx + 5.0f, cy + 9.0f, 3.2f, kMenuGlyphColor);
+    MLine(d, pcx + 7.0f, cy - 13.0f, pcx - 7.0f, cy + 13.0f, 3.0f, kMenuGlyphColor);
+}
+
+// Slider horizontal de brilho (mesmo estilo do slider de volume).
+void DrawBrightnessSlider(MenuDraw& d, int value) {
+    const int sx0 = 70, sx1 = 290, sy0 = 174, sy1 = 202;
+    const int cy = (sy0 + sy1) / 2;
+    const int knob_lo = sx0 + 12, knob_hi = sx1 - 13;
+    int v = value < 0 ? 0 : (value > 100 ? 100 : value);
+    const int knob_x = knob_lo + (knob_hi - knob_lo) * v / 100;
+    const int half = (sy1 - sy0) / 2;
+    MRoundRect(d, (sx0 + sx1) / 2.0f, cy, (sx1 - sx0) / 2.0f, half, half, kVolTrackColor);
+    const int fill_lo = sx0 + 4;
+    const int fill_hi = knob_x < fill_lo + 18 ? fill_lo + 18 : knob_x;
+    MRoundRect(d, (fill_lo + fill_hi) / 2.0f, cy, (fill_hi - fill_lo) / 2.0f, half - 4, half - 4,
+               kVolFillColor);
+    MDisc(d, knob_x, cy, 14.0f, kMenuBgColor);
+    MDisc(d, knob_x, cy, 11.0f, kMenuGlyphColor);
+    // marcas de 20/40/60/80% abaixo do trilho
+    for (int i = 1; i < 5; ++i) {
+        const int tx = sx0 + (sx1 - sx0) * i / 5;
+        MDisc(d, tx, sy1 + 14.0f, 2.6f, v >= i * 20 ? kMenuGlyphColor : kMenuPlateColor);
+    }
+}
+
 void DrawMenuOverlay(uint16_t* buf, int x0, int y0, int x1, int y1) {
     const int page = s_menu_page.load(std::memory_order_relaxed);
     if (page < 0) {
@@ -679,6 +750,12 @@ void DrawMenuOverlay(uint16_t* buf, int x0, int y0, int x1, int y1) {
         if (cur >= 0 && cur < 4) {
             MRoundRectBorder(d, kLangX[cur], kLangY[cur], kMenuHalf, 12, 3, kMenuGlyphColor);
         }
+    } else if (page == 4) {
+        // pagina de brilho: Voltar, valor em %, sol e slider (arraste)
+        DrawMenuIcon(d, 0, kMenuCx[0], kMenuCy[0], bright, batt);
+        DrawMenuIcon(d, 2, kMenuCx[2], kMenuCy[0], bright, batt);
+        DrawPercentValue(d, bright, kMenuCx[1], kMenuCy[0]);
+        DrawBrightnessSlider(d, bright);
     }
 }
 
