@@ -284,6 +284,81 @@ void DrawBatteryRing(uint16_t* buf, int x0, int y0, int x1, int y1) {
     }
 }
 
+// ---- Indicador de microfone aberto: ícone de mic + VU (nível real do mic) ----
+// Desenhado no overlay (como o anel e o slider), então nenhum toast/emoção do
+// emote consegue escondê-lo: fica visível exatamente enquanto a escuta está
+// ativa (estado listening) e some quando o microfone fecha (idle/falando).
+std::atomic<bool> s_mic_visible{false};
+std::atomic<int> s_mic_level{0};  // 0..100
+std::atomic<int64_t> s_mic_last_refresh_us{0};
+std::atomic<bool> s_power_save_{false};
+constexpr int kMicPillX0 = 124, kMicPillX1 = 236, kMicPillY0 = 12, kMicPillY1 = 44;
+
+inline bool InRoundRect(float x, float y, float x0, float y0, float x1, float y1, float r) {
+    const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    const float hx = (x1 - x0) * 0.5f - r, hy = (y1 - y0) * 0.5f - r;
+    const float dx = fabsf(x - cx) - hx, dy = fabsf(y - cy) - hy;
+    const float ox = dx > 0.0f ? dx : 0.0f, oy = dy > 0.0f ? dy : 0.0f;
+    return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(dx, dy), 0.0f) - r <= 0.0f;
+}
+
+void DrawMicIndicator(uint16_t* buf, int x0, int y0, int x1, int y1) {
+    if (!s_mic_visible.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const int bx0 = kMicPillX0 > x0 ? kMicPillX0 : x0;
+    const int bx1 = kMicPillX1 < x1 ? kMicPillX1 : x1;
+    const int by0 = kMicPillY0 > y0 ? kMicPillY0 : y0;
+    const int by1 = kMicPillY1 < y1 ? kMicPillY1 : y1;
+    if (bx0 >= bx1 || by0 >= by1) {
+        return;
+    }
+    const int level = s_mic_level.load(std::memory_order_relaxed);
+    const int stride = x1 - x0;
+    for (int py = by0; py < by1; ++py) {
+        uint16_t* row = buf + (py - y0) * stride;
+        for (int px = bx0; px < bx1; ++px) {
+            const float x = px + 0.5f, y = py + 0.5f;
+            if (!InRoundRect(x, y, kMicPillX0, kMicPillY0, kMicPillX1, kMicPillY1, 16.0f)) {
+                continue;
+            }
+            uint16_t c = __builtin_bswap16(row[px - x0]);
+            c = Blend565(c, 0x1082, 0.85f);  // pílula escura de fundo
+            // microfone
+            if (InRoundRect(x, y, 149.0f, 16.0f, 159.0f, 32.0f, 5.0f)) {
+                c = Blend565(c, 0xFFFF, 1.0f);
+            }
+            const float dx = x - 154.0f, dy = y - 28.0f;
+            const float d = sqrtf(dx * dx + dy * dy);
+            if (y > 28.0f && d >= 9.0f && d <= 11.0f) {
+                c = Blend565(c, 0xFFFF, 1.0f);  // arco
+            }
+            if (x >= 153.0f && x < 155.0f && y >= 37.0f && y < 40.0f) {
+                c = Blend565(c, 0xFFFF, 1.0f);  // haste
+            }
+            if (x >= 146.0f && x < 162.0f && y >= 40.0f && y < 42.0f) {
+                c = Blend565(c, 0xFFFF, 1.0f);  // base
+            }
+            // VU: 5 barras crescentes, em passos de 20%
+            for (int i = 0; i < 5; ++i) {
+                float f = (static_cast<float>(level) - i * 20.0f) / 20.0f;
+                if (f <= 0.02f) {
+                    continue;
+                }
+                if (f > 1.0f) {
+                    f = 1.0f;
+                }
+                const float bx = 172.0f + i * 9.0f;
+                const float bh = 6.0f + i * 3.0f;
+                if (InRoundRect(x, y, bx, 28.0f - bh * 0.5f, bx + 6.0f, 28.0f + bh * 0.5f, 3.0f)) {
+                    c = Blend565(c, kVolFillColor, 0.25f + 0.75f * f);
+                }
+            }
+            row[px - x0] = __builtin_bswap16(c);
+        }
+    }
+}
+
 // ---- Menu em tela cheia (toque duplo com a tela acordada) ----
 // Paginas: -1 escondido, 0 principal (6 icones), 1 configuracoes (voltar + Wi-Fi),
 // 2 apenas o icone Voltar sobre o QR do modo AP
@@ -627,6 +702,9 @@ static void OnFlushCallback(int x_start, int y_start, int x_end, int y_end, cons
         if (menu_page < 0 && s_volume_level.load(std::memory_order_relaxed) >= 0) {
             DrawVolumeOverlay(buf, x_start, y_start, x_end, y_end);
         }
+        if (menu_page < 0) {
+            DrawMicIndicator(buf, x_start, y_start, x_end, y_end);
+        }
     }
 
     // Every exit from here must end in a flush-finished report, one way or the other.
@@ -789,7 +867,9 @@ void EmoteDisplay::SetStatus(const char* const status) {
     ESP_LOGI(TAG, "SetStatus: %s", status);
     if (emote_handle_ && status && strlen(status) > 0) {
         if (std::strcmp(status, Lang::Strings::LISTENING) == 0) {
-            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_LISTEN, NULL);
+            // O VU nativo do emote (EMOTE_MGR_EVT_LISTEN) é escondido por
+            // qualquer outro evento (texto do STT, toast, emoção). O indicador
+            // de mic agora é desenhado pelo overlay (SetMicIndicator).
         } else if (std::strcmp(status, Lang::Strings::STANDBY) == 0) {
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_IDLE, NULL);
         } else if (std::strcmp(status, Lang::Strings::SPEAKING) == 0) {
@@ -819,6 +899,7 @@ void EmoteDisplay::SetPowerSaveMode(bool on) {
     if (emote_handle_ == nullptr || panel_ == nullptr) {
         return;
     }
+    s_power_save_.store(on);
     // tela apagada: DISPOFF no painel (para de dirigir a matriz); o GRAM
     // mantém o último quadro e volta com DISPON, sem reinit.
     esp_lcd_panel_disp_on_off(panel_, !on);
@@ -834,6 +915,49 @@ void EmoteDisplay::SetVolumeSlider(int level, bool visible) {
     }
     // Força um refresh completo (o overlay é desenhado no flush; a animação
     // pode estar parada quando o overlay aparece/muda/esconde).
+    if (emote_lock(emote_handle_) == ESP_OK) {
+        emote_notify_all_refresh(emote_handle_);
+        emote_unlock(emote_handle_);
+    }
+}
+
+void EmoteDisplay::SetMicIndicator(bool visible) {
+    if (emote_handle_ == nullptr) {
+        return;
+    }
+    if (s_mic_visible.exchange(visible) == visible) {
+        return;
+    }
+    if (!visible) {
+        s_mic_level.store(0);
+    }
+    if (emote_lock(emote_handle_) == ESP_OK) {
+        emote_notify_all_refresh(emote_handle_);
+        emote_unlock(emote_handle_);
+    }
+}
+
+void EmoteDisplay::SetMicLevel(int level) {
+    if (emote_handle_ == nullptr || !s_mic_visible.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (level < 0) {
+        level = 0;
+    } else if (level > 100) {
+        level = 100;
+    }
+    const int prev = s_mic_level.exchange(level);
+    if (s_power_save_.load(std::memory_order_relaxed)) {
+        return;  // tela apagada: guarda o nível, sem forçar refresh
+    }
+    const int64_t now = esp_timer_get_time();
+    const int64_t last = s_mic_last_refresh_us.load(std::memory_order_relaxed);
+    // ~10 Hz no máximo, e só quando o nível muda de forma visível (ou a cada
+    // 250 ms para o VU decair quando o som acaba).
+    if (abs(level - prev) < 5 && (now - last) < 250000) {
+        return;
+    }
+    s_mic_last_refresh_us.store(now, std::memory_order_relaxed);
     if (emote_lock(emote_handle_) == ESP_OK) {
         emote_notify_all_refresh(emote_handle_);
         emote_unlock(emote_handle_);

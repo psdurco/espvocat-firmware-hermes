@@ -59,6 +59,10 @@ public:
     // Overlay de volume touch (nível 0..100; visible=false esconde). Só o
     // EmoteDisplay implementa; nas outras telas é no-op.
     virtual void SetVolumeSlider(int level, bool visible) { (void)level; (void)visible; }
+    // Indicador de microfone aberto (ícone de mic + VU); só o EmoteDisplay
+    // implementa. Visível apenas enquanto a escuta está ativa.
+    virtual void SetMicIndicator(bool visible) { (void)visible; }
+    virtual void SetMicLevel(int level) { (void)level; }
     // Anel de bateria na borda (8 seções); só o EmoteDisplay implementa.
     virtual void SetBatteryRing(int level, bool charging, bool full) {
         (void)level; (void)charging; (void)full;

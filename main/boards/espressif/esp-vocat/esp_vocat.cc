@@ -695,12 +695,15 @@ private:
     void HandleIdleUiTick() {
         // menu ou QR do modo AP aberto: não deixa a tela dormir
         auto& app = Application::GetInstance();
-        const bool idle = (app.GetDeviceState() == kDeviceStateIdle);
+        const auto state = app.GetDeviceState();
+        // a tela pode dormir em idle e em listening (escuta aberta, sem fala);
+        // speaking/connecting/notifying mantêm a tela acesa
+        const bool can_sleep = (state == kDeviceStateIdle || state == kDeviceStateListening);
         if (screen_sleeping_) {
-            if (!idle) {
+            if (!can_sleep) {
                 WakeScreenIfSleeping();
             }
-            // Tela apagada (e idle): não redesenha overlay nenhum — o painel
+            // Tela apagada: não redesenha overlay nenhum — o painel
             // está com DISPOFF e o emote parado; nada de acordar o QSPI/PSRAM
             // a cada segundo por causa do anel/slider.
             return;
@@ -714,7 +717,7 @@ private:
             sleep_countdown_ = 0;
             return;
         }
-        if (!idle) {
+        if (!can_sleep) {
             idle_seconds_ = 0;
             sleep_countdown_ = 0;
             return;
@@ -746,7 +749,7 @@ private:
             ESP_LOGI(TAG, "Idle %d s: preparando para dormir", idle_seconds_);
             return;
         }
-        if (idle_seconds_ % kIdleMoodPeriodSeconds == 0) {
+        if (state == kDeviceStateIdle && idle_seconds_ % kIdleMoodPeriodSeconds == 0) {
             static const char* const moods[] = {
                 "winking", "happy", "confused", "sleepy", "shocked", "neutral"
             };

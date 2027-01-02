@@ -98,6 +98,7 @@ void AudioService::Initialize(AudioCodec* codec) {
             if (rms >= 180.0f) {
                 loud_until_ms_.store(esp_timer_get_time() / 1000 + 700);
             }
+            UpdateMicLevel(rms);
         }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
@@ -132,6 +133,7 @@ void AudioService::Start() {
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                           AS_EVENT_LOW_POWER_LISTENING |
                                            AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
@@ -188,7 +190,8 @@ void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
-                                         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+                                         AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                         AS_EVENT_LOW_POWER_LISTENING);
 
     bool notify_drained = false;
     {
@@ -256,7 +259,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 void AudioService::AudioInputTask() {
     constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
                                                   AS_EVENT_WAKE_WORD_RUNNING |
-                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                                  AS_EVENT_LOW_POWER_LISTENING;
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -318,6 +322,38 @@ void AudioService::AudioInputTask() {
                 PushTaskToEncodeQueue(kAudioTaskTypeEncodeToTestingQueue, std::move(data));
                 continue;
             }
+        }
+
+        /* Low-power server-wake listening: sem AFE/WakeNet. Lê quadros de
+         * 60 ms direto do codec (mono) e entrega pro Opus; o gate de energia
+         * do Application guarda o silêncio e só manda voz (com pre-roll). */
+        if (bits & AS_EVENT_LOW_POWER_LISTENING) {
+            std::vector<int16_t> data;
+            const int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
+            if (ReadAudioData(data, 16000, samples)) {
+                if (codec_->input_channels() == 2) {
+                    std::vector<int16_t> mono(data.size() / 2);
+                    for (size_t i = 0, j = 0; i < mono.size(); ++i, j += 2) {
+                        mono[i] = data[j];
+                    }
+                    data = std::move(mono);
+                }
+                if (!data.empty()) {
+                    int64_t sum = 0;
+                    for (int16_t s : data) {
+                        sum += static_cast<int64_t>(s) * s;
+                    }
+                    const float rms = sqrtf(static_cast<float>(sum) / data.size());
+                    if (rms >= 180.0f) {
+                        loud_until_ms_.store(esp_timer_get_time() / 1000 + 700);
+                    }
+                    UpdateMicLevel(rms);
+                }
+                PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+                continue;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
         }
 
         /* Feed the selected audio engine */
@@ -740,6 +776,7 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             }
         }
         audio_engine_->EnableVoiceProcessing(true);
+        xEventGroupClearBits(event_group_, AS_EVENT_LOW_POWER_LISTENING);
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     } else {
         if (audio_engine_initialized_) {
@@ -747,6 +784,42 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     }
+}
+
+// Escuta server-wake em baixo consumo: sem AFE/WakeNet (que consomem dezenas
+// de mA contínuos) — só leitura de quadros de 60 ms + Opus e o gate de
+// energia no Application. Usado em idle e em listening (sem playback);
+// em speaking volta EnableVoiceProcessing(true) com AEC para o barge-in.
+void AudioService::EnableLowPowerListening(bool enable) {
+    ESP_LOGD(TAG, "%s low power listening", enable ? "Enabling" : "Disabling");
+    if (enable) {
+        if (audio_engine_initialized_) {
+            audio_engine_->EnableVoiceProcessing(false);
+            audio_engine_->EnableWakeWordDetection(false);
+        }
+        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING |
+                                              AS_EVENT_WAKE_WORD_RUNNING);
+        xEventGroupSetBits(event_group_, AS_EVENT_LOW_POWER_LISTENING);
+    } else {
+        xEventGroupClearBits(event_group_, AS_EVENT_LOW_POWER_LISTENING);
+    }
+}
+
+// RMS do microfone -> 0..100 para o VU na tela (piso ~60, topo ~960, decaimento suave).
+void AudioService::UpdateMicLevel(float rms) {
+    int lvl;
+    if (rms <= 60.0f) {
+        lvl = 0;
+    } else if (rms >= 960.0f) {
+        lvl = 100;
+    } else {
+        lvl = static_cast<int>((rms - 60.0f) * 100.0f / 900.0f);
+    }
+    const int prev = mic_level_.load(std::memory_order_relaxed);
+    if (lvl < prev - 14) {
+        lvl = prev - 14;
+    }
+    mic_level_.store(lvl, std::memory_order_relaxed);
 }
 
 void AudioService::EnableAudioTesting(bool enable) {

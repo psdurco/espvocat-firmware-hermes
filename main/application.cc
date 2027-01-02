@@ -275,6 +275,14 @@ void Application::Run() {
                     break;
                 }
             }
+            // VU do indicador de microfone (visível só em listening): o nível
+            // real chega a cada quadro de 60 ms e o display coalesce os refreshes.
+            if (GetDeviceState() == kDeviceStateListening) {
+                auto display = Board::GetInstance().GetDisplay();
+                if (display != nullptr) {
+                    display->SetMicLevel(audio_service_.GetMicLevel());
+                }
+            }
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -309,18 +317,6 @@ void Application::Run() {
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
 #if CONFIG_SERVER_WAKE_WORD
-            // Escuta sem fala: volta ao idle para a tela poder dormir e o
-            // desenho da "escuta" (VU) parar (a wake word continua ativa).
-            if (GetDeviceState() == kDeviceStateListening) {
-                if (audio_service_.IsVoiceDetected()) {
-                    listening_silence_ticks_ = 0;
-                } else if (++listening_silence_ticks_ >= 30) {
-                    listening_silence_ticks_ = 0;
-                    SetDeviceState(kDeviceStateIdle);
-                }
-            } else {
-                listening_silence_ticks_ = 0;
-            }
             // sem wake word local: se o canal caiu, tenta reabrir e voltar a ouvir
             if (clock_ticks_ % 5 == 0 && GetDeviceState() == kDeviceStateIdle &&
                 protocol_ != nullptr && !protocol_->IsAudioChannelOpened()) {
@@ -723,25 +719,12 @@ void Application::InitializeProtocol() {
                     // descarta audio ainda enfileirado (barge-in/interrupcao imediata)
                     audio_service_.ResetDecoder();
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-#ifdef CONFIG_SERVER_WAKE_WORD
-                        if (listen_after_abort_) {
-                            // toque interrompeu a fala: volta a escutar (VU),
-                            // não vai para o idle como se fosse "tchau"
-                            listen_after_abort_ = false;
-                            SetDeviceState(kDeviceStateListening);
-                        } else {
-                            // fim normal da resposta: volta ao idle com a wake
-                            // word escutando (a tela pode dormir; a janela da
-                            // ponte continua valendo por ~45 s)
-                            SetDeviceState(kDeviceStateIdle);
-                        }
-#else
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
+                            // fim da resposta: volta a escutar (VU do mic ligado)
                             SetDeviceState(kDeviceStateListening);
                         }
-#endif
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -917,7 +900,7 @@ void Application::HandleToggleChatEvent() {
         // tela (estado listening) e janela de conversa na ponte, sem fala
         // nenhuma da ponte (quem responde é o usuário, falando depois).
         ListeningMode mode = GetDefaultListeningMode();
-        if (!protocol_->IsAudioChannelOpened() || !audio_service_.IsAudioProcessorRunning()) {
+        if (!protocol_->IsAudioChannelOpened() || !audio_service_.IsListeningActive()) {
             SetDeviceState(kDeviceStateConnecting);
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode, true); });
             return;
@@ -935,10 +918,6 @@ void Application::HandleToggleChatEvent() {
         SetListeningMode(mode);
 #endif
     } else if (state == kDeviceStateSpeaking) {
-#ifdef CONFIG_SERVER_WAKE_WORD
-        // toque durante a fala = interromper e voltar a escutar (VU), não "tchau"
-        listen_after_abort_ = true;
-#endif
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
 #ifdef CONFIG_SERVER_WAKE_WORD
@@ -1152,6 +1131,9 @@ void Application::HandleStateChangedEvent() {
     auto display = board.GetDisplay();
     auto led = board.GetLed();
     led->OnStateChanged();
+    // Indicador de microfone (ícone mic + VU) exatamente enquanto a escuta
+    // está ativa: aparece ao abrir (listening) e some quando o mic fecha.
+    display->SetMicIndicator(new_state == kDeviceStateListening);
 
     switch (new_state) {
         case kDeviceStateUnknown:
@@ -1172,9 +1154,6 @@ void Application::HandleStateChangedEvent() {
                 // acorda para transmitir e para o beacon DTIM).
                 board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 audio_service_.EnableWakeWordDetection(false);
-                // Sem playback no idle não há eco para cancelar: AEC desligado
-                // poupa CPU no AFE (é religado ao falar, para o barge-in).
-                audio_service_.EnableDeviceAec(false);
                 Schedule([this]() { StartServerWakeIdle(); });
             } else {
                 audio_service_.EnableVoiceProcessing(false);
@@ -1192,12 +1171,9 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
-#ifdef CONFIG_SERVER_WAKE_WORD
-            audio_service_.EnableDeviceAec(false);  // escutando: sem playback, sem AEC
-#endif
 
             // Make sure the audio processor is running
-            if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
+            if (play_popup_on_listening_ || !audio_service_.IsListeningActive()) {
                 // For auto mode, wait for the playback queue to drain before enabling
                 // voice processing. This prevents audio truncation when STOP arrives
                 // late due to network jitter. Instead of blocking the main loop here,
@@ -1214,10 +1190,8 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 #ifdef CONFIG_SERVER_WAKE_WORD
-            // TTS chegando em tempo real: WiFi em modo desempenho e AEC
-            // ligado (necessário para o barge-in por voz durante a fala).
+            // TTS chegando em tempo real: WiFi em modo desempenho.
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-            audio_service_.EnableDeviceAec(aec_mode_ == kAecOnDeviceSide);
 #endif
 
             if (listening_mode_ != kListeningModeRealtime) {

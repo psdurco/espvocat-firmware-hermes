@@ -52,6 +52,9 @@
 #define AS_EVENT_WAKE_WORD_RUNNING (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING (1 << 2)
 #define AS_EVENT_AUDIO_INPUT_STOP_REQUEST (1 << 4)
+// server-wake em idle: sem AFE/WakeNet — o input task só entrega quadros de
+// 60 ms (Opus) e o gate de energia do Application decide o que vai pela rede.
+#define AS_EVENT_LOW_POWER_LISTENING (1 << 5)
 
 #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                  \
     ((duration_ms) == 5     ? ESP_OPUS_ENC_FRAME_DURATION_5_MS   \
@@ -128,6 +131,8 @@ public:
         return voice_detected_.load() ||
                loud_until_ms_.load(std::memory_order_relaxed) > esp_timer_get_time() / 1000;
     }
+    // Nível do microfone 0..100 (RMS suavizado) para o VU na tela.
+    int GetMicLevel() const { return mic_level_.load(std::memory_order_relaxed); }
     bool IsIdle();
     bool IsPlaybackIdle();
     bool IsWakeWordRunning() const {
@@ -136,11 +141,18 @@ public:
     bool IsAudioProcessorRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
     }
+    bool IsLowPowerListening() const {
+        return xEventGroupGetBits(event_group_) & AS_EVENT_LOW_POWER_LISTENING;
+    }
+    bool IsListeningActive() const {
+        return IsAudioProcessorRunning() || IsLowPowerListening();
+    }
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();
     void EnableVoiceProcessing(bool enable);
+    void EnableLowPowerListening(bool enable);
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
@@ -205,6 +217,8 @@ private:
     bool audio_engine_initialized_ = false;
     std::atomic<bool> voice_detected_{false};
     std::atomic<int64_t> loud_until_ms_{0};
+    std::atomic<int> mic_level_{0};
+    void UpdateMicLevel(float rms);
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

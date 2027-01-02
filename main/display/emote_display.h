@@ -31,6 +31,8 @@ public:
     virtual void UpdateStatusBar(bool update_all = false) override;
     virtual void SetPowerSaveMode(bool on) override;
     virtual void SetVolumeSlider(int level, bool visible) override;
+    virtual void SetMicIndicator(bool visible) override;
+    virtual void SetMicLevel(int level) override;
     virtual void SetBatteryRing(int level, bool charging, bool full) override;
     virtual void SetMenuState(int page, int brightness) override;
     virtual void SetMenuLanguage(int lang_index) override;

@@ -162,8 +162,6 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
-    bool listen_after_abort_ = false;       // toque durante a fala: voltar a escutar depois do abort
-    int listening_silence_ticks_ = 0;       // escuta sem fala: volta ao idle (economia)
     // Server-wake: o uplink fica retido em silêncio (pre-roll curto) e só vai
     // para a rede quando o VAD local ouve voz + ~1,2 s depois.
     std::deque<std::unique_ptr<AudioStreamPacket>> uplink_hold_;
